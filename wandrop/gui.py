@@ -8,6 +8,8 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
+import traceback
+from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Optional
@@ -15,6 +17,7 @@ from typing import Optional
 from . import APP_NAME, DEFAULT_MAILBOX_URL, DEFAULT_TRANSIT_RELAY, __version__
 from .config import (
     append_history,
+    get_config_dir,
     get_config_path,
     get_effective_relays,
     load_config,
@@ -61,8 +64,11 @@ class WanDropApp:
         style = ttk.Style(self.root)
         for theme in ("vista", "clam", "default"):
             if theme in style.theme_names():
-                style.theme_use(theme)
-                break
+                try:
+                    style.theme_use(theme)
+                    break
+                except tk.TclError:
+                    continue
         style.configure("Title.TLabel", font=("Microsoft YaHei UI", 13, "bold"))
         style.configure("Sub.TLabel", foreground="#555555")
         style.configure("Code.TLabel", font=("Consolas", 16, "bold"), foreground="#0b57d0")
@@ -508,7 +514,30 @@ class WanDropApp:
         messagebox.showinfo("已恢复", "已恢复默认公共 Mailbox 与 Transit Relay。")
 
 
+def _log_startup_exception(exc_type, exc_value, exc_tb) -> None:
+    msg = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    try:
+        log_dir = get_config_dir()
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = log_dir / "startup.log"
+        with open(log_file, "a", encoding="utf-8") as f:
+            f.write(f"\n--- {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ---\n{msg}\n")
+    except OSError:
+        pass
+    try:
+        messagebox.showerror(
+            f"{APP_NAME} 启动异常",
+            f"程序运行遇到未捕获错误：{exc_value}\n\n详细日志已保存至 %APPDATA%\\WanDrop\\startup.log",
+        )
+    except Exception:
+        pass
+        
 def main() -> None:
-    root = tk.Tk()
-    WanDropApp(root)
-    root.mainloop()
+    sys.excepthook = _log_startup_exception
+    try:
+        root = tk.Tk()
+        WanDropApp(root)
+        root.mainloop()
+    except Exception:
+        _log_startup_exception(*sys.exc_info())
+        raise
