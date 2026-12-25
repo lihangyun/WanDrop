@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import secrets
 import socket
 import struct
 from typing import Any, Callable, Optional
@@ -33,6 +32,7 @@ from .security import (
 )
 
 MAX_RECORD_SIZE = 16 * 1024 * 1024  # 单帧上限 16 MB，防止恶意超大包 OOM
+RECORD_IO_TIMEOUT = 35.0  # 单帧读写空闲超时（秒），避免跨境中继静默断连无限卡死
 
 
 class ProtocolError(RuntimeError):
@@ -67,7 +67,7 @@ def get_local_ipv4_hints() -> list[str]:
 
 
 class EncryptedStream:
-    """基于 NaCl SecretBox + 单向递增 Nonce 的双向加密记录流。"""
+    """基于 NaCl SecretBox + 单向递增 Nonce 的双向加密记录流（带读写超时）。"""
 
     def __init__(
         self,
@@ -76,6 +76,7 @@ class EncryptedStream:
         send_key: bytes,
         recv_key: bytes,
         mode: str = "中继加密",
+        io_timeout: float = RECORD_IO_TIMEOUT,
     ) -> None:
         self.reader = reader
         self.writer = writer
@@ -84,33 +85,84 @@ class EncryptedStream:
         self._send_nonce = 0
         self._recv_nonce = 0
         self.mode = mode
+        self.io_timeout = io_timeout
         self._closed = False
 
-    async def send_record(self, plaintext: bytes) -> None:
+    def _timeout_message(self, action: str, timeout: float) -> str:
+        return (
+            f"{action}超时（{int(timeout)} 秒无响应），当前通道：{self.mode}。"
+            "可能因跨境中继丢包/限速或连接已被静默重置。"
+            "请重试、先发送小文件测试，或在「传输记录 / 设置」中切换更近的自建私有中继。"
+        )
+
+    async def _readexactly_with_timeout(
+        self,
+        n: int,
+        timeout: float,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> bytes:
+        task = asyncio.create_task(self.reader.readexactly(n))
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        try:
+            while True:
+                if cancel_check and cancel_check():
+                    task.cancel()
+                    raise InterruptedError("传输已取消")
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    task.cancel()
+                    raise ProtocolError(self._timeout_message("接收数据", timeout))
+                done, _ = await asyncio.wait({task}, timeout=min(0.4, remaining))
+                if task in done:
+                    return task.result()
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+        except asyncio.IncompleteReadError as exc:
+            raise ProtocolError(
+                f"对方已断开连接或通道意外中断（当前通道：{self.mode}）"
+            ) from exc
+
+    async def send_record(
+        self,
+        plaintext: bytes,
+        *,
+        timeout: Optional[float] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
         if self._closed:
             raise ProtocolError("加密连接已关闭")
+        if cancel_check and cancel_check():
+            raise InterruptedError("传输已取消")
         if len(plaintext) > MAX_RECORD_SIZE:
             raise ProtocolError("单帧数据超过允许上限")
+        eff_timeout = self.io_timeout if timeout is None else timeout
         encrypted = self._send_box.encrypt(plaintext, nonce=_counter_nonce(self._send_nonce))
         payload = bytes(encrypted)
         self._send_nonce += 1
         self.writer.write(struct.pack("!I", len(payload)) + payload)
-        await self.writer.drain()
+        try:
+            await asyncio.wait_for(self.writer.drain(), timeout=eff_timeout)
+        except asyncio.TimeoutError as exc:
+            raise ProtocolError(self._timeout_message("发送数据", eff_timeout)) from exc
+        except OSError as exc:
+            raise ProtocolError(f"发送数据时连接中断（{self.mode}）: {exc}") from exc
 
-    async def recv_record(self) -> bytes:
+    async def recv_record(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> bytes:
         if self._closed:
             raise ProtocolError("加密连接已关闭")
-        try:
-            header = await self.reader.readexactly(4)
-        except asyncio.IncompleteReadError as exc:
-            raise ProtocolError("对方已断开连接或传输意外中断") from exc
+        eff_timeout = self.io_timeout if timeout is None else timeout
+        header = await self._readexactly_with_timeout(4, eff_timeout, cancel_check)
         (length,) = struct.unpack("!I", header)
         if length == 0 or length > MAX_RECORD_SIZE + 64:
             raise ProtocolError(f"收到异常加密帧长度: {length}")
-        try:
-            payload = await self.reader.readexactly(length)
-        except asyncio.IncompleteReadError as exc:
-            raise ProtocolError("读取加密数据帧中断") from exc
+        payload = await self._readexactly_with_timeout(length, eff_timeout, cancel_check)
         expected_nonce = _counter_nonce(self._recv_nonce)
         if len(payload) < 24 or payload[:24] != expected_nonce:
             raise ProtocolError("加密帧 Nonce 校验失败（可能存在重放或数据损坏）")
@@ -121,11 +173,26 @@ class EncryptedStream:
         self._recv_nonce += 1
         return plaintext
 
-    async def send_json(self, obj: dict[str, Any]) -> None:
-        await self.send_record(json.dumps(obj, ensure_ascii=False).encode("utf-8"))
+    async def send_json(
+        self,
+        obj: dict[str, Any],
+        *,
+        timeout: Optional[float] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> None:
+        await self.send_record(
+            json.dumps(obj, ensure_ascii=False).encode("utf-8"),
+            timeout=timeout,
+            cancel_check=cancel_check,
+        )
 
-    async def recv_json(self) -> dict[str, Any]:
-        raw = await self.recv_record()
+    async def recv_json(
+        self,
+        *,
+        timeout: Optional[float] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> dict[str, Any]:
+        raw = await self.recv_record(timeout=timeout, cancel_check=cancel_check)
         try:
             data = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -140,7 +207,7 @@ class EncryptedStream:
         self._closed = True
         try:
             self.writer.close()
-            await self.writer.wait_closed()
+            await asyncio.wait_for(self.writer.wait_closed(), timeout=3.0)
         except Exception:
             pass
 
@@ -365,17 +432,28 @@ async def _connect_via_relay(
     transit_key: bytes,
     side: str,
     is_sender: bool,
-    timeout: float = 15.0,
+    connect_timeout: float = 15.0,
+    wait_peer_timeout: float = 30.0,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, str]:
-    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=timeout)
+    reader, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=connect_timeout)
     try:
         req = f"please relay {_relay_token(transit_key)} for side {side}\n".encode("ascii")
         writer.write(req)
-        await writer.drain()
-        resp = await asyncio.wait_for(reader.readline(), timeout=timeout)
+        await asyncio.wait_for(writer.drain(), timeout=connect_timeout)
+        resp = await asyncio.wait_for(reader.readline(), timeout=wait_peer_timeout)
         if resp.strip().lower() != b"ok":
-            raise ProtocolError(f"中继服务器拒绝请求: {resp.decode('ascii', errors='replace').strip()}")
+            raise ProtocolError(f"中继服务器 ({host}:{port}) 拒绝请求: {resp.decode('ascii', errors='replace').strip()}")
         return await _complete_peer_handshake(reader, writer, transit_key, is_sender, f"中继 ({host}:{port})")
+    except asyncio.TimeoutError as exc:
+        writer.close()
+        try:
+            await writer.wait_closed()
+        except Exception:
+            pass
+        raise ProtocolError(
+            f"连接中继服务器 ({host}:{port}) 超时，可能因跨境网络丢包或被阻断。"
+            "请重试或在「传输记录 / 设置」中切换自定义私有中继。"
+        ) from exc
     except Exception:
         writer.close()
         try:
@@ -414,8 +492,8 @@ async def _complete_peer_handshake(
     my_hs = _sender_handshake(transit_key) if is_sender else _receiver_handshake(transit_key)
     expected_peer_hs = _receiver_handshake(transit_key) if is_sender else _sender_handshake(transit_key)
     writer.write(my_hs)
-    await writer.drain()
-    peer_hs = await asyncio.wait_for(reader.readexactly(len(expected_peer_hs)), timeout=15.0)
+    await asyncio.wait_for(writer.drain(), timeout=15.0)
+    peer_hs = await asyncio.wait_for(reader.readexactly(len(expected_peer_hs)), timeout=20.0)
     if peer_hs != expected_peer_hs:
         raise ProtocolError("Transit 对端握手认证失败")
     return reader, writer, label
@@ -425,6 +503,7 @@ async def _race_and_select_stream(
     candidates: list[asyncio.Task[tuple[asyncio.StreamReader, asyncio.StreamWriter, str]]],
     transit_key: bytes,
     is_sender: bool,
+    cancel_check: Optional[Callable[[], bool]] = None,
 ) -> EncryptedStream:
     """并发竞速多个候选连接（直连优先），选定第一个成功的连接并安全关闭其余连接。"""
     winner: Optional[tuple[asyncio.StreamReader, asyncio.StreamWriter, str]] = None
@@ -433,7 +512,9 @@ async def _race_and_select_stream(
 
     try:
         while pending and winner is None:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            if cancel_check and cancel_check():
+                raise InterruptedError("传输已取消")
+            done, pending = await asyncio.wait(pending, timeout=0.4, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 try:
                     res = task.result()
@@ -460,9 +541,9 @@ async def _race_and_select_stream(
     reader, writer, label = winner
     if is_sender:
         writer.write(b"go\n")
-        await writer.drain()
+        await asyncio.wait_for(writer.drain(), timeout=15.0)
     else:
-        reply = await asyncio.wait_for(reader.readline(), timeout=15.0)
+        reply = await asyncio.wait_for(reader.readline(), timeout=20.0)
         if reply.strip() != b"go":
             writer.close()
             raise ProtocolError("发送方未确认选用该传输通道")
@@ -498,7 +579,8 @@ async def establish_sender_stream(
             server = await asyncio.start_server(_on_direct, "0.0.0.0", 0)
             sock = server.sockets[0]
             listen_port = sock.getsockname()[1]
-            for ip in get_local_ipv4_hints():
+            local_ips = await asyncio.to_thread(get_local_ipv4_hints)
+            for ip in local_ips:
                 my_hints.append({"type": "direct", "host": ip, "port": listen_port})
         except OSError:
             server = None
@@ -514,7 +596,7 @@ async def establish_sender_stream(
             status_cb=status_cb,
         )
         if status_cb:
-            status_cb("密钥协商成功，正在尝试直连 / 连接中继通道...")
+            status_cb(f"密钥协商成功，正在建立通道（直连优先，中继 {relay_host}:{relay_port} 兜底）...")
 
         tasks: list[asyncio.Task[tuple[asyncio.StreamReader, asyncio.StreamWriter, str]]] = []
         tasks.append(
@@ -538,7 +620,7 @@ async def establish_sender_stream(
 
             tasks.append(asyncio.create_task(_wait_inbound()))
 
-        return await _race_and_select_stream(tasks, transit_key, is_sender=True)
+        return await _race_and_select_stream(tasks, transit_key, is_sender=True, cancel_check=cancel_check)
     finally:
         if server is not None:
             server.close()
@@ -573,7 +655,7 @@ async def establish_receiver_stream(
         status_cb=status_cb,
     )
     if status_cb:
-        status_cb("密钥协商成功，正在连接发送方（直连优先，自动中继兜底）...")
+        status_cb(f"密钥协商成功，正在连接发送方（直连优先，中继 {relay_host}:{relay_port} 兜底）...")
 
     tasks: list[asyncio.Task[tuple[asyncio.StreamReader, asyncio.StreamWriter, str]]] = []
     if enable_direct_tcp:
@@ -604,4 +686,4 @@ async def establish_receiver_stream(
     for rhost, rport in relay_targets:
         tasks.append(asyncio.create_task(_delayed_relay(rhost, rport)))
 
-    return await _race_and_select_stream(tasks, transit_key, is_sender=False)
+    return await _race_and_select_stream(tasks, transit_key, is_sender=False, cancel_check=cancel_check)
