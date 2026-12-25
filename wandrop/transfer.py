@@ -1,4 +1,4 @@
-"""高层文件传输逻辑：流式分块读写、SHA-256 校验、防路径穿越落盘、实时速度与进度回调。"""
+"""高层文件传输逻辑：64 KB 流式分块读写、SHA-256 校验、防路径穿越落盘、实时速度与进度回调。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from typing import Callable, Optional
 from . import APP_ID, DEFAULT_MAILBOX_URL, DEFAULT_TRANSIT_RELAY
 from .archive import zip_directory
 from .protocol import (
+    RECORD_IO_TIMEOUT,
     MailboxClient,
     ProtocolError,
     establish_receiver_stream,
@@ -29,7 +30,7 @@ from .security import (
     sanitize_filename,
 )
 
-CHUNK_SIZE = 256 * 1024  # 256 KB 分块，兼顾吞吐、响应速度与低内存占用
+CHUNK_SIZE = 64 * 1024  # 64 KB 分块：海外中继较慢时也能平滑刷新进度
 
 
 @dataclass
@@ -129,14 +130,29 @@ async def send_path(
             "sha256": file_sha256,
             "is_zipped_folder": path.is_dir(),
         }
-        await stream.send_json(meta)
+        await stream.send_json(meta, timeout=RECORD_IO_TIMEOUT, cancel_check=cancel_check)
 
-        ack = await stream.recv_json()
+        if on_progress:
+            on_progress(
+                TransferProgress(
+                    phase="sending",
+                    sent_bytes=0,
+                    total_bytes=total_size,
+                    speed_bps=0.0,
+                    percent=0.0 if total_size > 0 else 100.0,
+                    mode=stream.mode,
+                    filename=display_name,
+                )
+            )
+        if on_status:
+            on_status(f"等待对方确认接收元数据（{stream.mode}）...")
+
+        ack = await stream.recv_json(timeout=RECORD_IO_TIMEOUT, cancel_check=cancel_check)
         if ack.get("type") != "accept":
             raise ProtocolError(ack.get("reason") or "对方拒绝接收或未确认")
 
         if on_status:
-            on_status(f"正在加密发送 ({stream.mode})...")
+            on_status(f"正在加密发送 {display_name}（{stream.mode}，若超 {int(RECORD_IO_TIMEOUT)} 秒无响应将自动超时）...")
 
         sent = 0
         start_time = time.monotonic()
@@ -149,7 +165,7 @@ async def send_path(
                 chunk = f.read(CHUNK_SIZE)
                 if not chunk:
                     break
-                await stream.send_record(chunk)
+                await stream.send_record(chunk, timeout=RECORD_IO_TIMEOUT, cancel_check=cancel_check)
                 sent += len(chunk)
                 now = time.monotonic()
                 if now - last_report >= 0.08 or sent == total_size:
@@ -184,7 +200,7 @@ async def send_path(
 
         if on_status:
             on_status("等待对方完成 SHA-256 校验确认...")
-        done_msg = await stream.recv_json()
+        done_msg = await stream.recv_json(timeout=RECORD_IO_TIMEOUT, cancel_check=cancel_check)
         if done_msg.get("type") != "done" or not done_msg.get("ok"):
             raise ProtocolError(done_msg.get("reason") or "对方校验失败，请重试")
 
@@ -241,7 +257,7 @@ async def receive_to_dir(
             status_cb=on_status,
         )
 
-        offer = await stream.recv_json()
+        offer = await stream.recv_json(timeout=RECORD_IO_TIMEOUT, cancel_check=cancel_check)
         if offer.get("type") != "offer":
             raise ProtocolError("未收到有效的文件元数据")
 
@@ -256,9 +272,23 @@ async def receive_to_dir(
         dest_path = safe_destination_path(save_dir, raw_filename)
         part_path = make_temp_part_path(dest_path)
 
-        await stream.send_json({"type": "accept"})
+        # 立即刷新文件真实总大小，避免在首块到达前一直显示 0 B / 0 B
+        if on_progress:
+            on_progress(
+                TransferProgress(
+                    phase="receiving",
+                    sent_bytes=0,
+                    total_bytes=total_size,
+                    speed_bps=0.0,
+                    percent=0.0 if total_size > 0 else 100.0,
+                    mode=stream.mode,
+                    filename=dest_path.name,
+                )
+            )
+
+        await stream.send_json({"type": "accept"}, timeout=RECORD_IO_TIMEOUT, cancel_check=cancel_check)
         if on_status:
-            on_status(f"正在加密接收 {dest_path.name} ({stream.mode})...")
+            on_status(f"正在加密接收 {dest_path.name}（{stream.mode}，若超 {int(RECORD_IO_TIMEOUT)} 秒无响应将自动超时）...")
 
         received = 0
         hasher = hashlib.sha256()
@@ -269,7 +299,7 @@ async def receive_to_dir(
             while received < total_size:
                 if cancel_check and cancel_check():
                     raise InterruptedError("已取消接收")
-                chunk = await stream.recv_record()
+                chunk = await stream.recv_record(timeout=RECORD_IO_TIMEOUT, cancel_check=cancel_check)
                 remaining = total_size - received
                 if len(chunk) > remaining:
                     raise ProtocolError("收到超出声明大小的数据块")
@@ -311,12 +341,15 @@ async def receive_to_dir(
         if actual_sha != expected_sha:
             remove_quietly(part_path)
             part_path = None
-            await stream.send_json({"type": "done", "ok": False, "reason": "SHA-256 校验不一致"})
+            await stream.send_json(
+                {"type": "done", "ok": False, "reason": "SHA-256 校验不一致"},
+                timeout=RECORD_IO_TIMEOUT,
+            )
             raise ProtocolError("SHA-256 完整性校验失败，文件可能已损坏，已自动删除临时文件")
 
         os.replace(part_path, dest_path)
         part_path = None
-        await stream.send_json({"type": "done", "ok": True})
+        await stream.send_json({"type": "done", "ok": True}, timeout=RECORD_IO_TIMEOUT)
         await mailbox.close(mood="happy")
 
         return TransferResult(
